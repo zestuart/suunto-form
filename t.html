@@ -1,0 +1,21 @@
+<uiView>
+  <div id="suuntoplus">
+
+    <!-- App title -->
+    <div class="cm-fg" style="width:100%;height:25%;">
+      <div class="sp-t-s p-hc" style="top:calc(60% - 50%e);">FORM OWS</div>
+    </div>
+
+    <!-- Goggles link state: Output/con is 1 when the goggles are connected -->
+    <div class="sp-t-s p-hc" style="top:38%;">Goggles link</div>
+    <div class="sp-d-s f-num p-hc" style="top:calc(54% - 50%e);">
+      <eval input="Zapp/{zapp_index}/Output/con" outputFormat="Count_Fourdigits" default="0" />
+    </div>
+
+    <!-- Workout duration, for a quick sanity check that the app is live -->
+    <div class="sp-d-m f-num p-hc" style="top:calc(85% - 50%e);">
+      <eval input="/Activity/Move/-1/Duration/Current" outputFormat="Duration_Training" default="--" />
+    </div>
+
+  </div>
+</uiView>

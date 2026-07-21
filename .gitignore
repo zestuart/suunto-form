@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# SuuntoPlus Editor build output
+*.dev
+*.zip
+
+# Node
+node_modules/

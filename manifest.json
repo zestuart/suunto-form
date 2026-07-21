@@ -1,0 +1,23 @@
+{
+  "name": "FORM OWS",
+  "version": "1.0",
+  "author": "zs",
+  "description": "FORM Smart Swim goggles HUD",
+  "type": "device",
+  "usage": "workout",
+  "modificationTime": 1749081600,
+  "activities": [83],
+  "in": [
+    { "name": "UnitsMode", "source": "Settings/Unit/UnitsMode", "type": "get" },
+    { "name": "HR", "source": "Activity/Move/-1/HeartRate/Current", "type": "subscribe" },
+    { "name": "Speed", "source": "Activity/Move/-1/Speed/Current", "type": "subscribe" },
+    { "name": "Distance", "source": "Activity/Activity/-1/Distance/Current", "type": "critical" },
+    { "name": "Duration", "source": "Activity/Move/-1/Duration/Current", "type": "subscribe" }
+  ],
+  "out": [
+    { "name": "con" }
+  ],
+  "template": [
+    { "name": "t.html" }
+  ]
+}
