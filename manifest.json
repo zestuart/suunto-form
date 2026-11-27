@@ -15,9 +15,19 @@
     { "name": "Duration", "source": "Activity/Move/-1/Duration/Current", "type": "subscribe" }
   ],
   "out": [
-    { "name": "con" }
+    { "name": "con" },
+    { "name": "rdy" }
+  ],
+  "settings": [
+    {
+      "shownName": "FORM goggles serial number",
+      "path": "serialNumber",
+      "type": "string",
+      "maxLength": 13,
+      "mandatory": "Copy the serial number exactly as shown in the FORM app. An incorrect serial number prevents watch-to-goggles pairing."
+    }
   ],
   "template": [
-    { "name": "t.html" }
+    { "name": "t.html", "displays": ["n", "o", "q"] }
   ]
 }

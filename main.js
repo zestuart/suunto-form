@@ -1,254 +1,708 @@
-// zzform01 — FORM Smart Swim goggles HUD bridge (SuuntoPlus "device" app).
-// Source project for the SuuntoPlus Editor (it compiles + deploys to the watch).
-//
-// The watch is BLE central: it connects to the FORM open-water-swim goggles,
-// registers the FORM GPS Watch Custom Service + 6 characteristics, then streams
-// distance / pace / timer / HR / activity-state to the HUD once per second.
-// Mirrors the Garmin "FORM Data Field" downstream protocol (static-RE spec) and
-// follows the proven lifecycle of templates/New-SuuntoPlus-BLE-Sport-App.
-//
-// Characteristic ids (registered in ext2..ext7, little-endian UUID arrays):
-//   0 = 00012004 Activity State        write  UINT8 state + UINT32
-//   1 = 00012005 GPS State             write  UINT8
-//   2 = 00012006 Requested Metrics     read + notify (goggles -> watch)
-//   3 = 00012007 Watch Metrics         write  TLV stream, <=20 B per write
-//   4 = 00012008 Activity Timer Time   write  UINT32 ms
-//   5 = 00012009 Measurement System    write  UINT8
-//
-// Only the lifecycle entrypoints (evaluate/onLoad/onExerciseStart/
-// getUserInterface) may be global function declarations; every helper is a
-// var-assigned function expression (the builder rejects other global functions).
+// FORM OWS goggles bridge for SuuntoPlus.
+// The BLE protocol uses little-endian UUID arrays and little-endian metric values.
 
-var conn, ext, state, started, regCount, registered, setupDone,
-    prevUnits, prevState, reqKeys, distRing, reachedReady, wq, writing, actState,
-    movingMs, lastDur, latchedMs;
+var conn, ext, state, regCount, registered, started, reachedReady;
+var wq, priorityFrame, writing, writePurpose, activeWriteUnits, activeWriteId, activeWriteBytes, pendingUnits;
+var prevUnits, prevState, actState, movingMs, lastDur, latchedMs;
+var requestedKeysRaw, requestedKeysTx, keysKnown, readPending;
+var failureCount, conSignal, readySignal, connectionFilter;
+var connectionGeneration, activeGeneration, connectInFlight, connected;
+var evaluationCycle, waitUntil, autoWaitUntil, connectRetryStep, recoveryEpoch;
+var activeOp, activeOpSlot, configRetryKind, configRetrySlot, configRetryCount;
+var pacePoints, paceLastDur, paceLastDist, pace15Speed, pace60Speed, paceSampleCount;
 
-// state machine
-var ST_CONNECT = 0, ST_REG = 1, ST_NOTIFY = 2, ST_SETUP = 3, ST_ARMED = 4,
-    ST_RECONNECT = 5, ST_READY = 10, WAIT = 99;
+var ST_CONNECT = 0, ST_REG = 1, ST_NOTIFY = 2, ST_SETUP_UNITS = 3;
+var ST_SETUP_GPS = 4, ST_KEYS_READ = 5, ST_ARMED = 6, ST_AUTO_WAIT = 7;
+var ST_CONFIG_FAULT = 8, ST_READY = 10, ST_CONNECT_BACKOFF = 11;
+var ST_CONFIG_BACKOFF = 12, ST_RECOVERY_HOLD = 13, ST_SETUP_ACTIVITY = 14;
+var WAIT = 99;
 
-var DEBUG = 0;                                        // 1 = systemEvent log to the device log (dev only)
-var DEFAULT_KEYS = [0x0a, 0x24, 0x0b, 0x18, 0x19];   // dist, pace, time, HR, HR-zone
-var GPS_STATE = 4;                                   // wire value 4 = GOOD (the watch has no GPS-accuracy
-                                                     // channel to source). Streamed every tick.
+var WRITE_NONE = 0, WRITE_SETUP_UNITS = 1, WRITE_SETUP_GPS = 2;
+var WRITE_STREAM = 3, WRITE_STREAM_UNITS = 4, WRITE_SETUP_ACTIVITY = 5;
+var WRITE_PRIORITY = 6;
+
+var OP_NONE = 0, OP_REG = 1, OP_NOTIFY = 2, OP_WRITE = 3;
+var CONFIG_REG = 1, CONFIG_NOTIFY = 2;
+
+var DEBUG = 0;
+var GPS_STATE = 4;
 
 var dbg = function(s){ if (DEBUG) systemEvent('FORM ' + s); };
-
-// --- byte packers (JS bitwise is 32-bit -> fits UINT32 exactly) ---
-// The FORM goggle reads every UINT32 LITTLE-endian (confirmed on-wire: movingMs=5000 ->
-// goggle 634:09:06 = byteswap32(5000)/1000). The state byte is a single leading byte and
-// parses correctly regardless. The Suunto BLE path to the goggle is little-endian throughout.
+var failLog = function(s){ systemEvent('FORM FAIL ' + s); };
 var u8 = function(v){ return v & 0xff; };
-var u32 = function(v){ v = v >>> 0; return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]; };
-var rnd = function(x){ return (x + 0.5) | 0; };   // round, positive values only (no Math dependency)
-var hex = function(arr){ var H = '0123456789abcdef', s = '', i, b; for (i = 0; i < arr.length; i++){ b = arr[i] & 0xff; s += H.charAt(b >> 4) + H.charAt(b & 15); } return s; };
+var u32 = function(v){
+  v = v >>> 0;
+  return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+};
+var rnd = function(x){ return (x + 0.5) | 0; };
+var hex = function(arr){
+  var H = '0123456789abcdef', s = '', i, b;
+  for (i = 0; i < arr.length; i++){
+    b = arr[i] & 0xff;
+    s += H.charAt(b >> 4) + H.charAt(b & 15);
+  }
+  return s;
+};
+var toUtf8 = function(value){
+  var bytes = [], i, c, next, code;
+  for (i = 0; i < value.length; i++){
+    c = value.charCodeAt(i);
+    if (c < 0x80){
+      bytes.push(c);
+    } else if (c < 0x800){
+      bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    } else if (c >= 0xd800 && c <= 0xdbff){
+      next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff){
+        code = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00);
+        bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f),
+          0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+        i++;
+      } else {
+        bytes.push(0xef, 0xbf, 0xbd);
+      }
+    } else if (c >= 0xdc00 && c <= 0xdfff){
+      bytes.push(0xef, 0xbf, 0xbd);
+    } else {
+      bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+  }
+  return bytes;
+};
 
-var loadExt = function(ix){ ext = undefined; ext = evalFile('{file_path}/ext' + ix + '.js'); };
-// register the next characteristic (slot baked into the ext), then wait for event 107
-var registerChar = function(ix){ loadExt(ix); ext(conn); state = WAIT; };
+var publish = function(output){
+  if (!output) return;
+  output.con = conSignal;
+  output.rdy = readySignal;
+};
 
-// --- write pump: at most ONE writeChar in flight. The firmware BLE queue is small
-//     (a burst of writes in one tick throws "Duktape BLE API 9" and kills the run),
-//     so writes are queued and drained one per write-done event (104). ---
-var enq = function(id, bytes){ wq.push(id); wq.push(bytes); };
-var pump = function(){
-  if (writing || !conn || wq.length === 0) return;
-  var id = wq.shift(), bytes = wq.shift();
+var loadExt = function(ix){
+  ext = undefined;
+  ext = evalFile('{file_path}/ext' + ix + '.js');
+};
+
+var clearTransport = function(){
+  wq = [];
+  writing = 0;
+  writePurpose = WRITE_NONE;
+  activeWriteUnits = -1;
+  activeWriteId = -1;
+  activeWriteBytes = null;
+  activeOp = OP_NONE;
+  activeOpSlot = -1;
+  readPending = 0;
+};
+
+var enterFault = function(){
+  clearTransport();
+  conSignal = 0;
+  readySignal = 0;
+  state = ST_CONFIG_FAULT;
+};
+
+var clearProfileProgress = function(){
+  clearTransport();
+  registered = 0;
+  regCount = 0;
+  prevUnits = -1;
+  pendingUnits = -1;
+  connectInFlight = 0;
+  connected = 0;
+  conn = undefined;
+};
+
+var enterRecoveryHold = function(){
+  clearTransport();
+  conSignal = 0;
+  readySignal = 0;
+  state = ST_RECOVERY_HOLD;
+};
+
+var scheduleConnectRetry = function(label){
+  var delay;
+  failureCount++;
+  failLog(label + ' count=' + failureCount);
+  activeGeneration = 0;
+  clearProfileProgress();
+
+  if (failureCount >= 10){
+    recoveryEpoch++;
+    failLog('recovery epoch=' + recoveryEpoch);
+    failureCount = 0;
+    connectRetryStep = 0;
+  }
+
+  delay = 2 << connectRetryStep;
+  if (delay > 16) delay = 16;
+  if (connectRetryStep < 3) connectRetryStep++;
+  waitUntil = evaluationCycle + delay;
+  state = ST_CONNECT_BACKOFF;
+};
+
+var scheduleConfigRetry = function(kind, slot, label){
+  var delay;
+  failLog(label + ' retry=' + configRetryCount);
+  activeOp = OP_NONE;
+  activeOpSlot = -1;
+  if (configRetryCount >= 3){
+    enterRecoveryHold();
+    return;
+  }
+  delay = 2 << configRetryCount;
+  configRetryCount++;
+  configRetryKind = kind;
+  configRetrySlot = slot;
+  waitUntil = evaluationCycle + delay;
+  state = ST_CONFIG_BACKOFF;
+};
+
+var enq = function(id, bytes, purpose, units){
+  wq.push({id:id, bytes:bytes, purpose:purpose || WRITE_STREAM, units:units});
+};
+
+var finishWrite = function(success, characteristicId){
+  var purpose = writePurpose;
+  var units = activeWriteUnits;
+  var bytes = activeWriteBytes;
+  writing = 0;
+  writePurpose = WRITE_NONE;
+  activeWriteUnits = -1;
+  activeWriteId = -1;
+  activeWriteBytes = null;
+  activeOp = OP_NONE;
+  activeOpSlot = -1;
+
+  if (!success) failLog('write event ch=' + characteristicId + ' purpose=' + purpose);
+
+  if (purpose === WRITE_SETUP_ACTIVITY){
+    if (success) state = ST_SETUP_UNITS;
+    else {
+      if (!priorityFrame) priorityFrame = bytes;
+      state = ST_SETUP_ACTIVITY;
+    }
+    return;
+  }
+  if (purpose === WRITE_SETUP_UNITS){
+    if (success) prevUnits = units;
+    state = ST_SETUP_GPS;
+    return;
+  }
+  if (purpose === WRITE_SETUP_GPS){
+    state = ST_KEYS_READ;
+    return;
+  }
+  if (!success && purpose === WRITE_PRIORITY && !priorityFrame) priorityFrame = bytes;
+  if (!success && (purpose === WRITE_STREAM || purpose === WRITE_STREAM_UNITS)){
+    wq.unshift({id:characteristicId, bytes:bytes, purpose:purpose, units:units});
+  }
+  if (purpose === WRITE_STREAM_UNITS && success) prevUnits = units;
+};
+
+var startWrite = function(id, bytes, purpose, units){
   writing = 1;
-  appConn.writeChar(conn, id, bytes);
-};
-
-// --- pace: speed over the last 15 s of distance, m/s ---
-var windowSpeed = function(distM){
-  distRing.push(distM);
-  if (distRing.length > 16) distRing.shift();   // 15 s window + current sample at 1 Hz
-  var span = distRing.length - 1;
-  if (span < 1) return 0;
-  var d = distM - distRing[0];
-  return d > 0 ? d / span : 0;
-};
-
-// --- Requested-Metrics parse (00012006). On the wire (observed) it is a list of metric
-//     key bytes zero-padded to a fixed buffer, e.g. `24 00 00 ... 00` = pace only. 0x00 is
-//     an EMPTY SLOT, not a key — skip it (emitting 0x00 entries corrupts the goggle parse).
-//     Empty / absent -> store-advertised default set. ---
-var parseKeys = function(data){
-  if (!data || data.length === 0) return DEFAULT_KEYS;
-  var out = [], i, b;
-  for (i = 0; i < data.length; i++){ b = data[i] & 0xff; if (b !== 0) out.push(b); }
-  return out.length ? out : DEFAULT_KEYS;
-};
-
-// --- metric value for a Watch-Metrics key (packed little-endian by u32). Pace = 100000/speed_mps
-//     = MILLISECONDS per 100 m (speed in m/s). 0x28 is a 60-s-avg pace in Garmin; we approximate
-//     it with the 15-s window for now. ---
-var metricValue = function(key, hr, distM, tMs, speedMs){
-  switch (key){
-    case 0x0a: return rnd(distM) * 100;                                       // distance -> cm
-    case 0x0b: return tMs;                                                    // moving timer ms
-    case 0x18: return hr | 0;                                                 // HR bpm
-    case 0x24:                                                                // pace ms/100m (15 s window)
-    case 0x28: return speedMs > 0 ? rnd(100000 / speedMs) : 0;               // pace = 100000/speed_mps
-    case 0x2b: { var s = tMs / 1000; return (s > 0 && distM > 0) ? rnd(100000 / (distM / s)) : 0; } // avg pace ms/100m
-    default:   return 0;   // 0x04 cal, 0x19 zone, 0x1d avgHR, 0x23 avgDist: unsourceable -> 0
+  writePurpose = purpose;
+  activeWriteUnits = units === undefined ? -1 : units;
+  activeWriteId = id;
+  activeWriteBytes = bytes;
+  activeOp = OP_WRITE;
+  activeOpSlot = id;
+  try {
+    appConn.writeChar(conn, id, bytes);
+  } catch (e){
+    finishWrite(0, id);
   }
 };
 
-// --- per-tick metric writer (ST_READY, ~1 Hz). Enqueues a full update only when the
-//     previous batch has drained; the pump sends one write at a time (event 104). ---
+var pump = function(){
+  var item;
+  if (writing || !conn) return;
+  if (priorityFrame){
+    item = priorityFrame;
+    priorityFrame = null;
+    startWrite(0, item, WRITE_PRIORITY, -1);
+    return;
+  }
+  if (wq.length === 0) return;
+  item = wq.shift();
+  startWrite(item.id, item.bytes, item.purpose, item.units);
+};
+
+var isSupportedKey = function(key){
+  return key === 0x0a || key === 0x0b || key === 0x18 ||
+    key === 0x24 || key === 0x28 || key === 0x2b;
+};
+
+var parseKeys = function(data){
+  var raw = [], tx = [], i, key;
+  if (data){
+    for (i = 0; i < data.length; i++){
+      key = data[i] & 0xff;
+      if (key !== 0){
+        raw.push(key);
+        if (isSupportedKey(key)) tx.push(key);
+      }
+    }
+  }
+  return {raw:raw, tx:tx};
+};
+
+var acceptKeys = function(data){
+  var parsed = parseKeys(data);
+  requestedKeysRaw = parsed.raw;
+  requestedKeysTx = parsed.tx;
+  keysKnown = 1;
+  readPending = 0;
+  readySignal = 1;
+  dbg('keys raw=' + requestedKeysRaw.length + ' tx=' + requestedKeysTx.length + ' ' + hex(requestedKeysRaw));
+};
+
+var readFailed = function(){
+  readPending = 0;
+  readySignal = keysKnown ? 1 : 0;
+  failLog('Requested Metrics read');
+};
+
+var resetPace = function(){
+  pacePoints = [];
+  paceLastDur = -1;
+  paceLastDist = 0;
+  pace15Speed = 0;
+  pace60Speed = 0;
+  paceSampleCount = 0;
+};
+
+var setPaceBaseline = function(duration, distance){
+  pacePoints = [{t:duration, d:distance}];
+  paceLastDur = duration;
+  paceLastDist = distance;
+  pace15Speed = 0;
+  pace60Speed = 0;
+  paceSampleCount = 0;
+};
+
+var samplePace = function(distance, duration){
+  if (actState !== 2) return;
+
+  if (paceLastDur < 0){
+    setPaceBaseline(duration, distance);
+    return;
+  }
+  if (duration < paceLastDur || distance < paceLastDist){
+    setPaceBaseline(duration, distance);
+    return;
+  }
+  if (duration === paceLastDur) return;
+
+  var deltaTime = duration - paceLastDur;
+  var deltaDistance = distance - paceLastDist;
+  var sampleSpeed = deltaTime > 0 ? deltaDistance / deltaTime : 0;
+  var divisor;
+  var cutoff;
+  var first;
+  var span;
+
+  pacePoints.push({t:duration, d:distance});
+  cutoff = duration - 15;
+  while (pacePoints.length > 1 && pacePoints[0].t < cutoff) pacePoints.shift();
+  first = pacePoints[0];
+  span = duration - first.t;
+  pace15Speed = span > 0 ? (distance - first.d) / span : sampleSpeed;
+
+  if (paceSampleCount < 60) paceSampleCount++;
+  divisor = paceSampleCount < 60 ? paceSampleCount : 60;
+  pace60Speed += (sampleSpeed - pace60Speed) / divisor;
+
+  paceLastDur = duration;
+  paceLastDist = distance;
+};
+
+var metricValue = function(key, hr, distM, tMs){
+  switch (key){
+    case 0x0a: return rnd(distM) * 100;
+    case 0x0b: return tMs;
+    case 0x18: return hr | 0;
+    case 0x24: return pace15Speed > 0 ? rnd(100000 / pace15Speed) : 0;
+    case 0x28: return pace60Speed > 0 ? rnd(100000 / pace60Speed) : 0;
+    case 0x2b: {
+      var seconds = tMs / 1000;
+      return seconds > 0 && distM > 0 ? rnd(100000 / (distM / seconds)) : 0;
+    }
+  }
+  return undefined;
+};
+
+var metricEntry = function(key, hr, distM, tMs){
+  if (key === 0x1a) return [0x1a, u8(hr), 0];
+  var value = metricValue(key, hr, distM, tMs);
+  if (value === undefined) return undefined;
+  var bytes = u32(value);
+  return [u8(key), bytes[0], bytes[1], bytes[2], bytes[3]];
+};
+
+var buildMetricPackets = function(keys, hr, distM, tMs){
+  var packets = [], buffer = [], i, entry;
+  for (i = 0; i < keys.length; i++){
+    entry = metricEntry(keys[i] & 0xff, hr, distM, tMs);
+    if (!entry) continue;
+    if (buffer.length > 0 && buffer.length + entry.length > 20){
+      packets.push(buffer);
+      buffer = [];
+    }
+    buffer = buffer.concat(entry);
+    if (buffer.length === 20){
+      packets.push(buffer);
+      buffer = [];
+    }
+  }
+  if (buffer.length > 0) packets.push(buffer);
+  return packets;
+};
+
 var runTick = function(input){
-  if (writing || wq.length > 0) return;    // previous batch still draining -> drop this frame
-
   var units = input.UnitsMode | 0;
-  var hr    = input.HR | 0;
+  var hr = input.HR | 0;
   var distM = +input.Distance || 0;
-  var durS  = +input.Duration || 0;
-  var speedMs = windowSpeed(distM);
+  var durS = +input.Duration || 0;
+  var timerBytes;
+  var stateBytes;
+  var packets;
+  var i;
 
-  // Moving timer = the watch's activity Duration (moving time). The Suunto Duration channel
-  // already EXCLUDES paused time (verified on-wire: dur=11.154 s after 46 s of pause), so
-  // track it directly while active and HOLD it across a pause. No delta/paused accounting ->
-  // no sub-second over-count at the pause edges, and it matches the watch face. (An earlier
-  // pausedMs subtraction lost ~0.5 s per pause.)
+  // Pace uses active Duration and must sample before a busy transport drops the frame.
+  samplePace(distM, durS);
   if (actState === 2) movingMs = rnd(durS * 1000);
   lastDur = durS;
-
-  if (units !== prevUnits){ enq(5, [u8(units)]); prevUnits = units; }   // Measurement System
-
-  enq(1, [u8(GPS_STATE)]);                                              // GPS State — every tick, unconditional
-
-  var t4 = u32(movingMs);
-  enq(4, t4);                                                           // Activity Timer Time (moving ms)
-
-  // Activity State (id 0) — UINT8 state + UINT32 = timerTime LATCHED at the last state
-  // transition: a snapshot, NOT a live value — re-sent verbatim every tick, frozen during
-  // pause, 0 on the explicit stop. The live timer rides on 0x2008/0x0b. (Sending a live
-  // value here instead produced garbage timer renders.)
-  if (actState !== prevState){ latchedMs = (actState === 5) ? 0 : movingMs; prevState = actState; }
-  var t0 = null;
-  if (actState !== 0xff){ t0 = [u8(actState)].concat(u32(latchedMs)); enq(0, t0); }
-
-  // wire-truth log, paused/stopped only (the garbage window): the exact bytes on the timer chars
-  if (DEBUG && actState !== 2){ dbg('w t4=' + hex(t4) + (t0 ? ' t0=' + hex(t0) : '')); }
-
-  // Watch Metrics (id 3) — TLV stream; writeChar caps at 20 B, so flush per 20.
-  var keys = reqKeys || DEFAULT_KEYS;
-  var buf = [], i, k, b;
-  for (i = 0; i < keys.length; i++){
-    k = keys[i] & 0xff;
-    if (k === 0x1a){ buf.push(0x1a, u8(hr), u8(0)); }       // [HR, zone]; zone unsourceable -> 0
-    else { b = u32(metricValue(k, hr, distM, movingMs, speedMs)); buf.push(u8(k), b[0], b[1], b[2], b[3]); }
-    while (buf.length >= 20){ enq(3, buf.slice(0, 20)); buf = buf.slice(20); }
+  if (writing || wq.length > 0){
+    pump();
+    return;
   }
-  if (buf.length > 0) enq(3, buf);
 
+  enq(1, [u8(GPS_STATE)], WRITE_STREAM);
+
+  timerBytes = u32(movingMs);
+  enq(4, timerBytes, WRITE_STREAM);
+
+  if (actState !== prevState){
+    latchedMs = actState === 5 ? 0 : movingMs;
+    prevState = actState;
+    stateBytes = [u8(actState)].concat(u32(latchedMs));
+    enq(0, stateBytes, WRITE_STREAM);
+  }
+
+  if (units !== prevUnits) enq(5, [u8(units)], WRITE_STREAM_UNITS, units);
+
+  if (DEBUG && actState !== 2) dbg('w t4=' + hex(timerBytes) + (stateBytes ? ' t0=' + hex(stateBytes) : ''));
+
+  // Watch Metrics entries use little-endian values and never cross a 20-byte packet boundary.
+  if (keysKnown && requestedKeysTx.length > 0){
+    packets = buildMetricPackets(requestedKeysTx, hr, distM, movingMs);
+    for (i = 0; i < packets.length; i++) enq(3, packets[i], WRITE_STREAM);
+  }
   pump();
 };
 
-// --- single BLE device: the goggles ---
-var bleEventHandler = function(characteristicId, eventId, data){
+var registerChar = function(ix){
+  activeOp = OP_REG;
+  activeOpSlot = ix;
+  state = WAIT;
+  try {
+    loadExt(2 + ix);
+    ext(conn);
+  } catch (e){
+    scheduleConfigRetry(CONFIG_REG, ix, 'registration exception');
+  }
+};
+
+var enableNotifications = function(){
+  activeOp = OP_NOTIFY;
+  activeOpSlot = 2;
+  state = WAIT;
+  try {
+    appConn.enaCharNotf(conn, 2);
+  } catch (e){
+    scheduleConfigRetry(CONFIG_NOTIFY, 2, 'notification exception');
+  }
+};
+
+var startConnect = function(){
+  var generation;
+  if (connectInFlight) return;
+  connectionGeneration++;
+  generation = connectionGeneration;
+  activeGeneration = generation;
+  connectInFlight = 1;
+  state = WAIT;
+  try {
+    loadExt(1);
+    conn = ext(function(characteristicId, eventId, data){
+      bleEventHandler(generation, characteristicId, eventId, data);
+    }, connectionFilter);
+  } catch (e){
+    scheduleConnectRetry('connect exception');
+  }
+};
+
+var bleEventHandler = function(generation, characteristicId, eventId, data){
+  var wasHold;
+  if (state === ST_CONFIG_FAULT || generation !== activeGeneration) return;
   dbg('ev ' + eventId + ' ch ' + characteristicId);
+
   switch (eventId){
-    case 100:                                              // connected
-      state = registered ? ST_NOTIFY : ST_REG;             // reconnect: re-enable notify; fresh: register
+    case 100:
+      wasHold = state === ST_RECOVERY_HOLD;
+      if (connected && !wasHold) return;
+      clearTransport();
+      connected = 1;
+      connectInFlight = 0;
+      conSignal = 1;
+      autoWaitUntil = 0;
+      waitUntil = 0;
+      if (wasHold) configRetryCount = 0;
+      state = registered ? ST_NOTIFY : ST_REG;
       break;
-    case 107:                                              // a characteristic UUID registered
+    case 101:
+      if (!connected && (state === ST_AUTO_WAIT || state === ST_RECOVERY_HOLD)) return;
+      wasHold = state === ST_RECOVERY_HOLD;
+      clearTransport();
+      connected = 0;
+      connectInFlight = 0;
+      conSignal = 0;
+      readySignal = 0;
+      if (wasHold) state = ST_RECOVERY_HOLD;
+      else {
+        autoWaitUntil = evaluationCycle + 10;
+        state = ST_AUTO_WAIT;
+      }
+      break;
+    case 102:
+      if (characteristicId === 2 && readPending) acceptKeys(data);
+      break;
+    case 106:
+      if (characteristicId === 2) acceptKeys(data);
+      break;
+    case 103:
+      if (characteristicId === 2 && readPending) readFailed();
+      break;
+    case 104:
+      if (activeOp === OP_WRITE && characteristicId === activeWriteId) finishWrite(1, characteristicId);
+      break;
+    case 105:
+      if (activeOp === OP_WRITE && characteristicId === activeWriteId) finishWrite(0, characteristicId);
+      break;
+    case 107:
+      if (activeOp !== OP_REG || characteristicId !== activeOpSlot) return;
+      activeOp = OP_NONE;
+      activeOpSlot = -1;
       regCount++;
-      if (regCount >= 6){ registered = 1; state = ST_NOTIFY; } else { state = ST_REG; }
+      configRetryCount = 0;
+      if (regCount >= 6){
+        registered = 1;
+        state = ST_NOTIFY;
+      } else state = ST_REG;
       break;
-    case 109:                                              // notify config done
-      state = ST_SETUP;
+    case 108:
+      if (activeOp !== OP_REG || characteristicId !== activeOpSlot) return;
+      scheduleConfigRetry(CONFIG_REG, characteristicId, 'registration event');
       break;
-    case 102:                                              // read done -> Requested Metrics
-    case 106:                                              // notification -> Requested Metrics
-      if (characteristicId === 2){ reqKeys = parseKeys(data); dbg('keys ' + reqKeys.length + ' ' + hex(reqKeys)); }
+    case 109:
+      if (activeOp !== OP_NOTIFY || characteristicId !== activeOpSlot) return;
+      activeOp = OP_NONE;
+      activeOpSlot = -1;
+      failureCount = 0;
+      connectRetryStep = 0;
+      configRetryCount = 0;
+      autoWaitUntil = 0;
+      waitUntil = 0;
+      state = started && (actState === 2 || actState === 3) ? ST_SETUP_ACTIVITY : ST_SETUP_UNITS;
       break;
-    case 104:                                              // write done -> send the next queued write
-      writing = 0;
-      pump();
+    case 110:
+      if (activeOp !== OP_NOTIFY || characteristicId !== activeOpSlot) return;
+      scheduleConfigRetry(CONFIG_NOTIFY, characteristicId, 'notification event');
       break;
-    case 105:                                              // write failed -> keep the pump moving
-      writing = 0;
-      dbg('FAIL ev 105 ch ' + characteristicId);
-      pump();
-      break;
-    case 101:                                              // disconnected (system auto-reconnects)
-      state = ST_RECONNECT;
-      break;
-    case 103: case 108: case 110: case 112:                // read/reg/config/connect failed
-      dbg('FAIL ev ' + eventId + ' ch ' + characteristicId);
+    case 112:
+      scheduleConnectRetry('connect event');
       break;
   }
 };
 
-// System calls this ~1 Hz once the app is selected (even before exercise start).
 function evaluate(input, output){
+  evaluationCycle++;
+  publish(output);
+
   switch (state){
-    case ST_CONNECT:                          // connect to the goggles
-      loadExt(1);
-      conn = ext(bleEventHandler);
+    case ST_CONNECT:
+      startConnect();
+      break;
+    case ST_REG:
+      registerChar(regCount);
+      break;
+    case ST_NOTIFY:
+      enableNotifications();
+      break;
+    case ST_SETUP_ACTIVITY:
+      priorityFrame = null;
       state = WAIT;
+      startWrite(0, [u8(actState)].concat(u32(latchedMs)), WRITE_SETUP_ACTIVITY, -1);
       break;
-    case ST_REG:                              // register the next characteristic (id = regCount)
-      registerChar(2 + regCount);             // ext2..ext7 -> ids 0..5
-      break;
-    case ST_NOTIFY:                           // enable notifications on Requested Metrics (id 2)
-      appConn.enaCharNotf(conn, 2);
+    case ST_SETUP_UNITS:
+      pendingUnits = input.UnitsMode | 0;
       state = WAIT;
+      startWrite(5, [u8(pendingUnits)], WRITE_SETUP_UNITS, pendingUnits);
       break;
-    case ST_SETUP:                            // profile up: close Searching, send units + GPS, read keys
-      output.con = 1;
-      if (!setupDone){
-        var u = input.UnitsMode | 0;
-        appConn.writeChar(conn, 5, [u8(u)]);  // Measurement System
-        prevUnits = u;
-        appConn.writeChar(conn, 1, [u8(GPS_STATE)]);  // GPS State: pre-start seed; runTick re-sends every tick
-        appConn.readChar(conn, 2);            // -> handler event 102 with the goggles' keys
-        setupDone = 1;
-      }
+    case ST_SETUP_GPS:
+      state = WAIT;
+      startWrite(1, [u8(GPS_STATE)], WRITE_SETUP_GPS, -1);
+      break;
+    case ST_KEYS_READ:
+      readPending = 1;
       state = ST_ARMED;
+      try {
+        appConn.readChar(conn, 2);
+      } catch (e){
+        readFailed();
+      }
       break;
-    case ST_ARMED:                            // connected, waiting for the swim to start
-      output.con = 1;
-      if (started){ state = ST_READY; }       // never blocks on the read; DEFAULT_KEYS until 102/106 lands
+    case ST_ARMED:
+      conSignal = 1;
+      readySignal = keysKnown ? 1 : 0;
+      if (started){
+        state = ST_READY;
+        if (!reachedReady){
+          dbg('ready');
+          reachedReady = 1;
+        }
+        runTick(input);
+      }
       break;
-    case ST_RECONNECT:                        // disconnected
-      output.con = 0;
-      setupDone = 0;
-      wq = []; writing = 0;                    // stale writes are invalid after a disconnect
-      state = WAIT;                            // wait for auto-reconnect (-> event 100)
+    case ST_AUTO_WAIT:
+      if (autoWaitUntil && evaluationCycle >= autoWaitUntil) enterRecoveryHold();
+      break;
+    case ST_CONNECT_BACKOFF:
+      if (evaluationCycle >= waitUntil) startConnect();
+      break;
+    case ST_CONFIG_BACKOFF:
+      if (evaluationCycle >= waitUntil){
+        if (configRetryKind === CONFIG_REG) registerChar(configRetrySlot);
+        else enableNotifications();
+      }
+      break;
+    case ST_RECOVERY_HOLD:
+      conSignal = 0;
+      readySignal = 0;
+      break;
+    case ST_CONFIG_FAULT:
+      conSignal = 0;
+      readySignal = 0;
+      clearTransport();
       break;
     case ST_READY:
-      if (!reachedReady){ dbg('ready'); reachedReady = 1; }
-      output.con = 1;
+      if (!reachedReady){
+        dbg('ready');
+        reachedReady = 1;
+      }
+      conSignal = 1;
+      readySignal = keysKnown ? 1 : 0;
       runTick(input);
       break;
-    default:                                  // WAIT / idle
-      break;
   }
+  publish(output);
 }
 
 function onLoad(_input, output){
+  state = ST_CONNECT;
+  regCount = 0;
+  registered = 0;
+  started = 0;
+  reachedReady = 0;
+  prevUnits = -1;
+  pendingUnits = -1;
+  prevState = 0xff;
+  actState = 0xff;
+  requestedKeysRaw = [];
+  requestedKeysTx = [];
+  keysKnown = 0;
+  readPending = 0;
+  failureCount = 0;
+  conSignal = 0;
+  readySignal = 0;
+  conn = undefined;
+  connectionFilter = undefined;
+  priorityFrame = null;
+  connectionGeneration = 0;
+  activeGeneration = 0;
+  connectInFlight = 0;
+  connected = 0;
+  evaluationCycle = 0;
+  waitUntil = 0;
+  autoWaitUntil = 0;
+  connectRetryStep = 0;
+  recoveryEpoch = 0;
+  activeOp = OP_NONE;
+  activeOpSlot = -1;
+  configRetryKind = 0;
+  configRetrySlot = -1;
+  configRetryCount = 0;
+  clearTransport();
+  movingMs = 0;
+  lastDur = -1;
+  latchedMs = 0;
+  resetPace();
+  publish(output);
+  try {
+    var serialNumber = localStorage.getItem('serialNumber');
+    if (typeof serialNumber !== 'string') throw new Error('missing');
+    var serialBytes = toUtf8(serialNumber);
+    if (serialBytes.length < 1 || serialBytes.length > 13) throw new Error('length');
+    connectionFilter = [0xff, 0x7d, 0x06].concat(serialBytes);
+  } catch (e){
+    failLog('configuration serialNumber');
+    enterFault();
+  }
   dbg('onLoad');
-  state = started = regCount = registered = setupDone = reachedReady = 0;
-  prevUnits = -1; prevState = 0xff; actState = 0xff;
-  reqKeys = undefined; distRing = [];
-  wq = []; writing = 0;
-  movingMs = 0; lastDur = -1; latchedMs = 0;
-  output.con = 0;
 }
 
-// Activity State remap (Garmin FORM): active=2, paused=3, stopped=5.
-function onExerciseStart(){ dbg('exStart'); started = 1; actState = 2; movingMs = 0; lastDur = -1; latchedMs = 0; }
-function onExercisePause(){ dbg('exPause m=' + movingMs); actState = 3; }
-function onExerciseContinue(){ dbg('exContinue m=' + movingMs); actState = 2; }
+function onExerciseStart(){
+  dbg('exStart');
+  started = 1;
+  actState = 2;
+  movingMs = 0;
+  lastDur = -1;
+  latchedMs = 0;
+  prevState = 2;
+  priorityFrame = [2,0,0,0,0];
+  resetPace();
+}
+
+function onExercisePause(){
+  dbg('exPause m=' + movingMs);
+  actState = 3;
+  latchedMs = movingMs;
+  prevState = 3;
+  priorityFrame = [3].concat(u32(latchedMs));
+}
+
+function onExerciseContinue(){
+  dbg('exContinue m=' + movingMs);
+  actState = 2;
+  latchedMs = movingMs;
+  prevState = 2;
+  priorityFrame = [2].concat(u32(latchedMs));
+}
+
 function onExerciseEnd(){
   dbg('exEnd m=' + movingMs + ' dur=' + lastDur);
-  actState = 5; latchedMs = 0;   // 0 on the explicit stop (RE-decoded)
-  // The framework disconnects right after the zapp is disabled, so the 1 Hz pump
-  // won't get another tick — send the stopped(5) state directly (best-effort) so the
-  // goggles exit the HUD cleanly instead of seeing an abrupt link loss.
-  if (conn){ try { appConn.writeChar(conn, 0, [u8(5)].concat(u32(0))); prevState = 5; } catch (e){} }
+  started = 0;
+  actState = 5;
+  latchedMs = 0;
+  priorityFrame = null;
+  if (conn){
+    try {
+      appConn.writeChar(conn, 0, [u8(5)].concat(u32(0)));
+      prevState = 5;
+    } catch (e){
+      failLog('direct stop exception');
+    }
+  }
 }
 
-function getUserInterface(){ return { template: 't' }; }
+function getUserInterface(){ return {template:'t'}; }
